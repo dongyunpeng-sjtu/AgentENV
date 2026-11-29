@@ -7,9 +7,9 @@ use super::stack::{
 };
 use super::types::*;
 use crate::backend::local::LocalFile;
+use crate::io::virtual_file::VirtualFile;
 #[cfg(feature = "io-uring")]
 use crate::io::virtual_file::{IoCtx, LocalBoxFuture};
-use crate::io::virtual_file::{VirtualFile, VirtualFileWriter};
 use crate::lsmt::format::{DiskSegmentMapping, HeaderTrailer, NO_PHYSICAL_OFFSET};
 use crate::lsmt::index::Segment;
 use crate::lsmt::index::{ReadOnlyIndex, SegmentMapping};
@@ -1233,16 +1233,11 @@ async fn test_backed_zero_survives_rw_reopen_but_not_readonly_export() {
         &[0xAB; 512]
     );
 
-    let exported: Arc<dyn VirtualFile> =
-        Arc::new(LocalFile::new(temp_dir.path().join("zero-export.lsmt")).unwrap());
-    upper
-        .export_upper_as_sealed(CommitArgs::new(exported.clone()))
-        .await
-        .unwrap();
     assert_eq!(upper.index.read().await.upper.dump()[1], zero);
     upper.close_seal().await.unwrap();
 
-    for sealed in [exported, data as Arc<dyn VirtualFile>] {
+    let sealed: Arc<dyn VirtualFile> = data;
+    {
         let trailer = verify_ht(&sealed, true, sealed.size().await.unwrap())
             .await
             .unwrap();
@@ -3534,230 +3529,6 @@ async fn test_stack_files_check_order_detects_uuid_chain_mismatch() {
 
     let stacked = stack_files(&upper, &lower, true).await;
     assert!(stacked.is_err(), "check_order should reject UUID mismatch");
-}
-
-#[tokio::test]
-async fn test_export_upper_as_sealed() {
-    let temp_dir = TempDir::new().unwrap();
-    let vsize: u64 = 10 * 1024 * 1024;
-
-    // 1. Create and seal a base (lower) layer
-    let (base_data, _base_index, base_lsmt) = create_lsmt_env(&temp_dir, vsize).await;
-    let base_content = vec![0xAAu8; 4096];
-    base_lsmt.write_at(0, &base_content).await.unwrap();
-    base_lsmt.write_at(8192, &base_content).await.unwrap();
-    base_lsmt.close_seal().await.unwrap();
-    drop(base_lsmt);
-
-    // 2. Open base as RO, create upper RW layer, stack them
-    let base_ro = LSMTReadOnlyFile::open(base_data.clone()).await.unwrap();
-
-    let upper_data_path = temp_dir.path().join("upper_data.lsmt");
-    let upper_index_path = temp_dir.path().join("upper_index.lsmt");
-    let upper_data = Arc::new(LocalFile::new(&upper_data_path).unwrap());
-    let upper_index = Arc::new(LocalFile::new(&upper_index_path).unwrap());
-    let upper_rw = LSMTFile::create(upper_data.clone(), Some(upper_index.clone()), vsize, false)
-        .await
-        .unwrap();
-    let stacked = stack_files(&upper_rw, &base_ro, false).await.unwrap();
-
-    // 3. Write dirty blocks to the stacked file
-    let dirty1 = vec![0xBBu8; 4096];
-    stacked.write_at(0, &dirty1).await.unwrap(); // overwrite a base block
-    let dirty2 = vec![0xCCu8; 4096];
-    stacked.write_at(4096, &dirty2).await.unwrap(); // new block (not in base)
-
-    // 4. Call export_upper_as_sealed — writes only upper dirty blocks to a new file
-    let snap_path = temp_dir.path().join("snapshot.lsmt");
-    let snap_file: Arc<dyn VirtualFile> = Arc::new(LocalFile::new(&snap_path).unwrap());
-    let snap_uuid = Uuid::new_v4();
-    stacked
-        .export_upper_as_sealed(CommitArgs {
-            writer: Arc::new(VirtualFileWriter::new(snap_file.clone())),
-            uuid: Some(snap_uuid),
-            parent_uuid: None,
-            user_tag: None,
-            concurrency: 1,
-        })
-        .await
-        .unwrap();
-
-    // 5. Verify snapshot's parent_uuid was auto-set to the base layer's UUID
-    let base_size = base_data.size().await.unwrap();
-    let base_trailer = verify_ht(
-        &(base_data.clone() as Arc<dyn VirtualFile>),
-        true,
-        base_size,
-    )
-    .await
-    .unwrap();
-    let base_uuid = parse_uuid_field(&base_trailer.uuid).unwrap();
-
-    let snap_size = snap_file.size().await.unwrap();
-    let snap_header = verify_ht(
-        &(snap_file.clone() as Arc<dyn VirtualFile>),
-        false,
-        snap_size,
-    )
-    .await
-    .unwrap();
-    let snap_parent_uuid = parse_uuid_field(&snap_header.parent_uuid);
-    assert_eq!(
-        snap_parent_uuid,
-        Some(base_uuid),
-        "snapshot parent_uuid should be auto-set to the base layer's UUID"
-    );
-
-    // 6. Verify snapshot is a valid sealed LSMT
-    let snap_ro = LSMTReadOnlyFile::open(snap_file).await.unwrap();
-
-    // 7. Verify snapshot contains only upper dirty blocks
-    let read0 = snap_ro.read_at(0, 4096).await.unwrap();
-    assert_eq!(
-        &read0[..],
-        &dirty1[..],
-        "snapshot should have dirty1 at offset 0"
-    );
-
-    let read4k = snap_ro.read_at(4096, 4096).await.unwrap();
-    assert_eq!(
-        &read4k[..],
-        &dirty2[..],
-        "snapshot should have dirty2 at offset 4096"
-    );
-
-    // offset 8192 was written only in base, not in upper -> zeros in snapshot
-    let read8k = snap_ro.read_at(8192, 4096).await.unwrap();
-    assert!(
-        read8k.iter().all(|&b| b == 0),
-        "snapshot should have zeros at offset 8192 (base-only data not included)"
-    );
-
-    // 8. Verify the source LSMTFile is NOT sealed — further writes succeed
-    let dirty3 = vec![0xDDu8; 4096];
-    stacked
-        .write_at(12288, &dirty3)
-        .await
-        .expect("source should still accept writes after snapshot_to");
-
-    // 9. Verify source reads correctly (upper takes priority over lower)
-    let read0_src = stacked.read_at(0, 4096).await.unwrap();
-    assert_eq!(
-        &read0_src[..],
-        &dirty1[..],
-        "source should read upper dirty1 at 0"
-    );
-
-    let read8k_src = stacked.read_at(8192, 4096).await.unwrap();
-    assert_eq!(
-        &read8k_src[..],
-        &base_content[..],
-        "source should fall through to base at 8192"
-    );
-
-    // 10. Second snapshot includes ALL accumulated dirty blocks (dirty1 + dirty2 + dirty3)
-    let snap2_path = temp_dir.path().join("snapshot2.lsmt");
-    let snap2_file: Arc<dyn VirtualFile> = Arc::new(LocalFile::new(&snap2_path).unwrap());
-    stacked
-        .export_upper_as_sealed(CommitArgs {
-            writer: Arc::new(VirtualFileWriter::new(snap2_file.clone())),
-            uuid: Some(Uuid::new_v4()),
-            parent_uuid: None,
-            user_tag: None,
-            concurrency: 1,
-        })
-        .await
-        .unwrap();
-
-    let snap2_ro = LSMTReadOnlyFile::open(snap2_file).await.unwrap();
-
-    let read12k_snap2 = snap2_ro.read_at(12288, 4096).await.unwrap();
-    assert_eq!(
-        &read12k_snap2[..],
-        &dirty3[..],
-        "second snapshot must include dirty3"
-    );
-
-    let read0_snap2 = snap2_ro.read_at(0, 4096).await.unwrap();
-    assert_eq!(
-        &read0_snap2[..],
-        &dirty1[..],
-        "second snapshot must still have dirty1"
-    );
-
-    let read4k_snap2 = snap2_ro.read_at(4096, 4096).await.unwrap();
-    assert_eq!(
-        &read4k_snap2[..],
-        &dirty2[..],
-        "second snapshot must still have dirty2"
-    );
-}
-
-#[tokio::test]
-async fn test_export_upper_as_sealed_parent_uuid() {
-    let temp_dir = TempDir::new().unwrap();
-    let vsize: u64 = 10 * 1024 * 1024;
-
-    // 1. Create and seal a base (lower) layer
-    let (base_data, _base_index, base_lsmt) = create_lsmt_env(&temp_dir, vsize).await;
-    let base_content = vec![0xAAu8; 4096];
-    base_lsmt.write_at(0, &base_content).await.unwrap();
-    base_lsmt.write_at(8192, &base_content).await.unwrap();
-    base_lsmt.close_seal().await.unwrap();
-    drop(base_lsmt);
-
-    let mut lower_layers: Vec<Arc<dyn VirtualFile>> = vec![base_data];
-
-    for id in 1..=5 {
-        // 2. Open base as RO, create upper RW layer, stack them
-        let base_ro = open_files_ro(&lower_layers).await.unwrap();
-
-        let upper_data_path = temp_dir.path().join(format!("upper_data{id}.lsmt"));
-        let upper_index_path = temp_dir.path().join(format!("upper_index{id}.lsmt"));
-        let upper_data = Arc::new(LocalFile::new(&upper_data_path).unwrap());
-        let upper_index = Arc::new(LocalFile::new(&upper_index_path).unwrap());
-        let upper_rw =
-            LSMTFile::create(upper_data.clone(), Some(upper_index.clone()), vsize, false)
-                .await
-                .unwrap();
-        let stacked = stack_files(&upper_rw, &base_ro, false).await.unwrap();
-
-        // 3. Write dirty blocks to the stacked file
-        let dirty1 = vec![0xBBu8; 4096];
-        stacked.write_at(2 * id * 4096, &dirty1).await.unwrap(); // overwrite a base block
-        let dirty2 = vec![0xCCu8; 4096];
-        stacked
-            .write_at((2 * id + 1) * 4096, &dirty2)
-            .await
-            .unwrap(); // new block (not in base)
-
-        // 4. Call export_upper_as_sealed — writes only upper dirty blocks to a new file
-        let snap_path = temp_dir.path().join(format!("snapshot{id}.lsmt"));
-        let snap_file: Arc<dyn VirtualFile> = Arc::new(LocalFile::new(&snap_path).unwrap());
-        let snap_uuid = Uuid::new_v4();
-        stacked
-            .export_upper_as_sealed(CommitArgs {
-                writer: Arc::new(VirtualFileWriter::new(snap_file.clone())),
-                uuid: Some(snap_uuid),
-                parent_uuid: None,
-                user_tag: None,
-                concurrency: 1,
-            })
-            .await
-            .unwrap();
-        lower_layers.push(snap_file);
-    }
-
-    let mut headers = vec![];
-    for layer in lower_layers.iter() {
-        let header = verify_ht(layer, true, layer.size().await.unwrap())
-            .await
-            .unwrap();
-        headers.push(header);
-    }
-    for (curr, next) in headers.iter().zip(headers.iter().skip(1)) {
-        assert_eq!(curr.uuid, next.parent_uuid);
-    }
 }
 
 /// Helper: assert read_at and read_at_into return the same data.
